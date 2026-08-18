@@ -937,6 +937,228 @@ async fn refused_forget_does_not_leave_untracked_cold_object() {
     result.expect("refused-forget orphan test failed");
 }
 
+/// Both racers PUT the same deterministic key. The loser re-reads under
+/// `FOR UPDATE` only after the winner committed, finds no hot row, and must
+/// leave the object alone: it is the one the winner's committed
+/// `cooled.object_key` names, so deleting it loses the memory for good.
+#[tokio::test]
+async fn losing_concurrent_forget_keeps_the_winners_cold_object() {
+    let db_name = format!("proxima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect(&url).await?;
+        pg.run_migrations().await?;
+        let owner = OwnerRef::Personal(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, AccessKind::Fact);
+        let pool = pg.pool_for_tests().clone();
+        let cold = Arc::new(MemoryColdStore::default());
+        let written =
+            ingest_fact_atomic(&pool, &permit, &draft(Some(("src", "k-race"))), None).await?;
+        let t = written.memory_id.into_inner();
+        let owner_id = owner.stored_owner_id();
+        let key = cold_object_key(&owner_hash_hex(&owner), written.handle, t);
+
+        // Winner: holds the row lock with the cooled stub and the hot delete
+        // still uncommitted.
+        let mut winner_tx = pool.begin().await?;
+        forget_memory(
+            &mut winner_tx,
+            &core_pg_sidecars(),
+            cold.as_ref(),
+            &key,
+            t,
+            owner_id,
+        )
+        .await?;
+
+        // Loser: the hot row is still visible to its snapshot, so it PUTs the
+        // same key and then blocks on the winner's FOR UPDATE.
+        let loser_pool = pool.clone();
+        let loser_cold = Arc::clone(&cold);
+        let loser_key = key.clone();
+        let loser = tokio::spawn(async move {
+            let mut tx = loser_pool.begin().await.map_err(|err| err.to_string())?;
+            let outcome = forget_memory(
+                &mut tx,
+                &core_pg_sidecars(),
+                loser_cold.as_ref(),
+                &loser_key,
+                t,
+                owner_id,
+            )
+            .await;
+            tx.rollback().await.map_err(|err| err.to_string())?;
+            Ok::<_, String>(outcome)
+        });
+
+        for _ in 0..100 {
+            let waiting: i64 =
+                sqlx::query_scalar("SELECT count(*)::bigint FROM pg_locks WHERE NOT granted")
+                    .fetch_one(&pool)
+                    .await?;
+            if waiting > 0 || loser.is_finished() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            !loser.is_finished(),
+            "the loser must be parked on the winner's row lock, its PUT already done"
+        );
+        winner_tx.commit().await?;
+
+        let outcome = loser.await.expect("join loser").expect("loser tx");
+        assert!(
+            matches!(outcome, Err(StorageError::NotFound)),
+            "an already-forgotten t is NotFound to the loser: {outcome:?}"
+        );
+
+        let located: String =
+            sqlx::query_scalar("SELECT object_key FROM proxima_core.cooled WHERE t = $1")
+                .bind(t)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(located, key, "the winner's locator names the shared key");
+        ColdObjectStore::get(cold.as_ref(), &located)
+            .await
+            .expect("the loser must not delete the object the winner's locator names");
+
+        let mut tx = pool.begin().await?;
+        hydrate_memory(&mut tx, &core_pg_sidecars(), cold.as_ref(), t).await?;
+        tx.commit().await?;
+        let hot: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM proxima_core.memory WHERE t = $1")
+                .bind(t)
+                .fetch_one(&pool)
+                .await?;
+        assert_eq!(hot, 1, "the forgotten memory stays recoverable");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("concurrent double-forget object-loss test failed");
+}
+
+/// Pinned shape for the loser of a double forget and for a plain second
+/// call: `NotFound`, the same answer an unknown `t` gets. Not `Ok`, because
+/// the identical miss is produced by a concurrent publish that moved the row
+/// out of the caller's ownership, where reporting success would be a lie.
+/// Either way the attempt leaves the existing cooled object untouched.
+#[tokio::test]
+async fn forget_of_an_already_cooled_t_reports_not_found() {
+    let db_name = format!("proxima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let cold = Arc::new(MemoryColdStore::default());
+        let pg = PgStorage::connect(&url).await?.with_cold(cold.clone());
+        pg.run_migrations().await?;
+        let owner = OwnerRef::Personal(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, AccessKind::Fact);
+        let pool = pg.pool_for_tests().clone();
+        let written = ingest_fact_atomic(&pool, &permit, &draft(None), None).await?;
+        let t = written.memory_id.into_inner();
+        let key = cold_object_key(&owner_hash_hex(&owner), written.handle, t);
+
+        MemoryAuthoringPort::forget_memory(&pg, &permit, written.memory_id).await?;
+
+        let err = MemoryAuthoringPort::forget_memory(&pg, &permit, written.memory_id)
+            .await
+            .expect_err("second forget of the same t");
+        assert!(matches!(err, StorageError::NotFound), "got {err:?}");
+
+        let mut tx = pool.begin().await?;
+        let err = forget_memory(
+            &mut tx,
+            &core_pg_sidecars(),
+            cold.as_ref(),
+            &key,
+            t,
+            owner.stored_owner_id(),
+        )
+        .await
+        .expect_err("verb-level forget of a cooled t");
+        assert!(matches!(err, StorageError::NotFound), "got {err:?}");
+        tx.rollback().await?;
+
+        ColdObjectStore::get(cold.as_ref(), &key)
+            .await
+            .expect("a refused re-forget must not delete the cooled object");
+        let mut tx = pool.begin().await?;
+        hydrate_memory(&mut tx, &core_pg_sidecars(), cold.as_ref(), t).await?;
+        tx.commit().await?;
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("already-cooled forget outcome test failed");
+}
+
+/// Forget keeps `ingest_keys` and moves the handle to the cooled stub, so an
+/// at-least-once source re-delivering a cooled admission must still get the
+/// idempotent replay carrying the original handle.
+#[tokio::test]
+async fn redelivering_a_cooled_ingest_key_is_an_idempotent_replay() {
+    let db_name = format!("proxima_test_{}", Uuid::now_v7().simple());
+    if let Err(e) = create_db(&db_name).await {
+        panic!("PG required for tests but admin connect failed: {e}");
+    }
+    let url = db_url(&db_name);
+    let result: Result<(), Box<dyn std::error::Error>> = async {
+        let pg = PgStorage::connect(&url).await?;
+        pg.run_migrations().await?;
+        let owner = OwnerRef::Personal(UserId::new(Uuid::now_v7()));
+        let permit = OwnerWritePermit::new_for_tests(owner, AccessKind::Fact);
+        let pool = pg.pool_for_tests();
+        let sourced = draft(Some(("src/webhook", "delivery-cooled")));
+        let written = ingest_fact_atomic(pool, &permit, &sourced, None).await?;
+        let t = written.memory_id.into_inner();
+
+        let cold = MemoryColdStore::default();
+        let key = cold_object_key(&owner_hash_hex(&owner), written.handle, t);
+        let mut tx = pool.begin().await?;
+        forget_memory(
+            &mut tx,
+            &core_pg_sidecars(),
+            &cold,
+            &key,
+            t,
+            owner.stored_owner_id(),
+        )
+        .await?;
+        tx.commit().await?;
+
+        let replay = ingest_fact_atomic(pool, &permit, &sourced, None)
+            .await
+            .expect("re-delivery of a cooled admission");
+        assert!(replay.idempotent_replay);
+        assert_eq!(replay.memory_id, written.memory_id);
+        assert_eq!(replay.handle, written.handle, "replay keeps the handle");
+
+        let hot: i64 = sqlx::query_scalar(
+            "SELECT count(*)::bigint FROM proxima_core.memory WHERE ingest_key = 'delivery-cooled'",
+        )
+        .fetch_one(pool)
+        .await?;
+        assert_eq!(hot, 0, "a replay mints no new hot row");
+        let stub: i64 =
+            sqlx::query_scalar("SELECT count(*)::bigint FROM proxima_core.cooled WHERE t = $1")
+                .bind(t)
+                .fetch_one(pool)
+                .await?;
+        assert_eq!(stub, 1, "the admission stays cooled");
+        Ok(())
+    }
+    .await;
+    let _ = drop_db(&db_name).await;
+    result.expect("cooled ingest-key replay test failed");
+}
+
 #[tokio::test]
 async fn forget_pinless_abstraction_is_refused() {
     let db_name = format!("proxima_test_{}", Uuid::now_v7().simple());

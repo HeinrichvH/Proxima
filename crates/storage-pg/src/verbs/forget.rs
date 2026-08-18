@@ -15,6 +15,12 @@ use crate::sidecars::PgSidecarRegistryFrozen;
 
 pub const COLD_FORMAT_VERSION: u8 = 4;
 
+/// Deterministic in `(owner_hash, handle, t)`: one object per Memory `t`,
+/// not one per forget attempt. Two racing forgets of the same `t` therefore
+/// PUT the same logical record to the same key, and a hydrate → forget cycle
+/// overwrites in place instead of orphaning the object hydrate left behind.
+/// [`compensate_forget_put`] depends on this: the key is not owned by one
+/// attempt, so a losing attempt must not delete it.
 #[must_use]
 pub fn cold_object_key(owner_hash: &str, handle: Uuid, t: Uuid) -> String {
     format!("cold/{owner_hash}/{handle}/{t}")
@@ -505,6 +511,29 @@ async fn persist_cooled_after_put(
     Ok(())
 }
 
+/// Undo the pre-commit PUT of a forget attempt that failed before it
+/// committed — except when the failure is [`StorageError::NotFound`].
+///
+/// `NotFound` from [`commit_forget`] means the locked re-read found no hot
+/// row for `(t, owner)`, and the loser of a concurrent forget of the same
+/// `t` sees exactly that after the winner commits. The key is a function of
+/// `(owner_hash, handle, t)` (see [`cold_object_key`]), so it is the object
+/// the winner's committed `cooled.object_key` names: deleting it here would
+/// leave the locator pointing at nothing and make the memory unrecoverable.
+///
+/// Cost of the rule: when `NotFound` came from a concurrent publish instead
+/// (the row moved to World, so the owner-scoped re-read misses), the object
+/// stays behind untracked under this owner's `cold/` prefix until the next
+/// forget of this `t` overwrites it. An untracked object is recoverable
+/// waste; a deleted one is lost data. Every other failure provably precedes
+/// any commit, so it still compensates.
+async fn compensate_forget_put(cold: &dyn ColdObjectStore, object_key: &str, err: &StorageError) {
+    if matches!(err, StorageError::NotFound) {
+        return;
+    }
+    delete_cold_object(cold, object_key).await;
+}
+
 pub(crate) async fn delete_cold_object(cold: &dyn ColdObjectStore, object_key: &str) {
     match cold.delete(object_key).await {
         Ok(()) | Err(StorageError::NotFound) => {}
@@ -781,7 +810,7 @@ pub async fn forget_memory(
     match commit_forget(tx, sidecars, cold, object_key, &rec, expected_owner_id).await {
         Ok(()) => Ok(()),
         Err(err) => {
-            delete_cold_object(cold, object_key).await;
+            compensate_forget_put(cold, object_key, &err).await;
             Err(err)
         }
     }
@@ -809,13 +838,14 @@ pub async fn forget_memory_oneshot(
         commit_forget(&mut tx, sidecars, cold, object_key, &rec, expected_owner_id).await
     {
         let _ = tx.rollback().await;
-        delete_cold_object(cold, object_key).await;
+        compensate_forget_put(cold, object_key, &err).await;
         return Err(err);
     }
-    if let Err(err) = tx.commit().await.map_err(map_err) {
-        delete_cold_object(cold, object_key).await;
-        return Err(err);
-    }
+    // A failed commit is ambiguous: the ack can be lost after Postgres
+    // committed the `cooled` row that names this object. Deleting the object
+    // on that error loses the memory it locates, so the object stays and the
+    // caller retries; the retry re-PUTs the same key.
+    tx.commit().await.map_err(map_err)?;
     Ok(())
 }
 

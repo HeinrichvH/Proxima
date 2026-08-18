@@ -151,8 +151,8 @@ Independent of entity tables.
 | Consequence | Effect |
 |---|---|
 | CDC | `announce.seq` |
-| writes are replayable | `ingest_keys` |
-| forget is cool | lock `(t, owner)`, PUT `cold/`, insert locator, delete hot; compensate the PUT if the locator write is refused or rolled back. Last-t forget deletes `memory_head`. Refuse if a remaining hot non-Fact would lose `groundingSupport` (no hot pin and no cooled Fact). |
+| writes are replayable | `ingest_keys`; the handle resolves through `memory` ∪ `cooled`, so a cooled admission still replays |
+| forget is cool | lock `(t, owner)`, PUT `cold/`, insert locator, delete hot; compensate the PUT when the locator write is refused, never when the locked re-read misses (`NotFound`) or the commit outcome is ambiguous — the key is `t`-deterministic and a concurrent forget's committed locator may already name it. Last-t forget deletes `memory_head`. Refuse if a remaining hot non-Fact would lose `groundingSupport` (no hot pin and no cooled Fact). |
 | hydrate | same `t`; recreates `memory_head` when the series was empty |
 
 <a id="scaling-envelope"></a>
