@@ -16,6 +16,7 @@ use crate::access::owner_columns::{lock_group_membership_tx, owner_binds};
 use crate::error::map_err;
 use crate::pg_ident::PgIdent;
 use crate::verbs::fact_retention::{legal_hold_active_tx, lock_legal_hold_tx};
+use crate::verbs::forget::ColdPurgePlan;
 
 type Tx<'a> = Transaction<'a, Postgres>;
 
@@ -104,9 +105,8 @@ pub async fn erase_group_owner_if_abandoned(
         tx.commit().await.map_err(map_err)?;
         return Ok(outcome);
     }
-    erase_selected(
+    let cold_purge = erase_selected(
         &mut tx,
-        cold,
         auth,
         owner,
         SelectionScope::Owner,
@@ -124,6 +124,7 @@ pub async fn erase_group_owner_if_abandoned(
     };
     upsert_audit_outcome(&mut tx, auth.audit(), &outcome, counts).await?;
     tx.commit().await.map_err(map_err)?;
+    super::forget::purge_cold_objects_after_commit(pool, cold, &cold_purge).await;
     Ok(outcome)
 }
 
@@ -144,9 +145,8 @@ pub async fn erase_personal_owner_if_drop_verified(
         tx.commit().await.map_err(map_err)?;
         return Ok(outcome);
     }
-    erase_selected(
+    let cold_purge = erase_selected(
         &mut tx,
-        cold,
         auth,
         owner,
         SelectionScope::Owner,
@@ -164,6 +164,7 @@ pub async fn erase_personal_owner_if_drop_verified(
     };
     upsert_audit_outcome(&mut tx, auth.audit(), &outcome, counts).await?;
     tx.commit().await.map_err(map_err)?;
+    super::forget::purge_cold_objects_after_commit(pool, cold, &cold_purge).await;
     Ok(outcome)
 }
 
@@ -197,9 +198,8 @@ pub async fn erase_group_source_scope_if_owner_abandoned(
         tx.commit().await.map_err(map_err)?;
         return Ok(outcome);
     }
-    erase_selected(
+    let cold_purge = erase_selected(
         &mut tx,
-        cold,
         auth,
         owner,
         SelectionScope::Source(source_id),
@@ -217,6 +217,7 @@ pub async fn erase_group_source_scope_if_owner_abandoned(
     };
     upsert_audit_outcome(&mut tx, auth.audit(), &outcome, counts).await?;
     tx.commit().await.map_err(map_err)?;
+    super::forget::purge_cold_objects_after_commit(pool, cold, &cold_purge).await;
     Ok(outcome)
 }
 
@@ -237,9 +238,8 @@ pub async fn erase_personal_source_scope_if_drop_verified(
         tx.commit().await.map_err(map_err)?;
         return Ok(outcome);
     }
-    erase_selected(
+    let cold_purge = erase_selected(
         &mut tx,
-        cold,
         auth,
         owner,
         SelectionScope::Source(source_id),
@@ -257,6 +257,7 @@ pub async fn erase_personal_source_scope_if_drop_verified(
     };
     upsert_audit_outcome(&mut tx, auth.audit(), &outcome, counts).await?;
     tx.commit().await.map_err(map_err)?;
+    super::forget::purge_cold_objects_after_commit(pool, cold, &cold_purge).await;
     Ok(outcome)
 }
 
@@ -286,7 +287,6 @@ async fn refuse_if_legal_hold_active(
 
 async fn erase_selected(
     tx: &mut Tx<'_>,
-    cold: &dyn ColdObjectStore,
     auth: &EraseAuthorization,
     owner: OwnerRef,
     scope: SelectionScope<'_>,
@@ -294,26 +294,8 @@ async fn erase_selected(
     goal_sidecar_tables: &[String],
     citation_mapping_sidecar_tables: &[String],
     cited_object_sidecar_tables: &[String],
-) -> Result<(), StorageError> {
-    create_selected_sets(tx, owner, scope).await?;
-    capture_selected_handles(tx).await?;
-    upsert_audit_outcome(
-        tx,
-        auth.audit(),
-        &ComplianceEraseOutcome::Refused {
-            operation_id: auth.audit().operation_id(),
-            reason: ComplianceEraseRefusal::OwnerNotAbandoned,
-        },
-        ComplianceEraseCounts::default(),
-    )
-    .await?;
-    let redactions = insert_redactions(tx, auth.audit().operation_id());
-    sqlx::query("CREATE TEMP TABLE compliance_counts(name text PRIMARY KEY, count bigint NOT NULL) ON COMMIT DROP")
-        .execute(&mut **tx)
-        .await
-        .map_err(map_err)?;
-    record_count(tx, "redacted_edge_targets", redactions).await?;
-    record_count(tx, "suppressed_keys", 0).await?;
+) -> Result<ColdPurgePlan, StorageError> {
+    open_erase_bookkeeping(tx, auth, owner, scope).await?;
 
     let delegated_authority_grants = delete_delegated_authority_grants(tx, owner, scope).await?;
     record_count(tx, "delegated_authority_grants", delegated_authority_grants).await?;
@@ -330,9 +312,10 @@ async fn erase_selected(
     delete_goal_refs(tx);
     delete_memory_refs(tx);
 
-    delete_dynamic_sidecars(tx, goal_sidecar_tables, "t", "selected_goals", "goal_id").await?;
+    let mut sidecar_rows =
+        delete_dynamic_sidecars(tx, goal_sidecar_tables, "t", "selected_goals", "goal_id").await?;
     delete_fixed_goal_sidecars(tx).await?;
-    delete_dynamic_sidecars(
+    sidecar_rows += delete_dynamic_sidecars(
         tx,
         fact_sidecar_tables,
         "t",
@@ -341,8 +324,6 @@ async fn erase_selected(
     )
     .await?;
     delete_fixed_memory_sidecars(tx).await?;
-    let _ = citation_mapping_sidecar_tables;
-    let _ = cited_object_sidecar_tables;
 
     let sketches = sqlx::query(
         "DELETE FROM proxima_core.sketch s
@@ -381,7 +362,7 @@ async fn erase_selected(
         "memory_id",
     )
     .await?;
-    let cooled = delete_selected_cooled(tx, cold).await?;
+    let (cooled, cold_purge) = delete_selected_cooled(tx).await?;
     for id in content_ids {
         super::content::gc_unreferenced_content(tx, id).await?;
     }
@@ -389,12 +370,56 @@ async fn erase_selected(
     let goals =
         delete_selected_table(tx, "proxima_core.goal", "t", "selected_goals", "goal_id").await?;
     record_count(tx, "goals", goals).await?;
+    let wake_configs = delete_wake_configs(tx, owner, scope).await?;
+    record_count(tx, "wake_configs", wake_configs).await?;
+    let blobs = delete_blobs(
+        tx,
+        owner,
+        scope,
+        citation_mapping_sidecar_tables,
+        cited_object_sidecar_tables,
+    )
+    .await?;
+    sidecar_rows += blobs.sidecar_rows;
+    record_count(tx, "sidecar_rows", sidecar_rows).await?;
+    record_count(tx, "blob_uploads", blobs.uploads).await?;
+    record_count(tx, "blobs", blobs.blobs).await?;
     sync_selected_heads(tx).await?;
     let receipts = 0;
     record_count(tx, "receipts", receipts).await?;
     let source_batches = 0;
     record_count(tx, "source_batches", source_batches).await?;
-    Ok(())
+    Ok(cold_purge)
+}
+
+/// Build the selection sets, stamp the in-progress (`Refused`) audit row that a
+/// crash mid-erase leaves behind, and open the per-transaction count table the
+/// deletions below tally into.
+async fn open_erase_bookkeeping(
+    tx: &mut Tx<'_>,
+    auth: &EraseAuthorization,
+    owner: OwnerRef,
+    scope: SelectionScope<'_>,
+) -> Result<(), StorageError> {
+    create_selected_sets(tx, owner, scope).await?;
+    capture_selected_handles(tx).await?;
+    upsert_audit_outcome(
+        tx,
+        auth.audit(),
+        &ComplianceEraseOutcome::Refused {
+            operation_id: auth.audit().operation_id(),
+            reason: ComplianceEraseRefusal::OwnerNotAbandoned,
+        },
+        ComplianceEraseCounts::default(),
+    )
+    .await?;
+    let redactions = insert_redactions(tx, auth.audit().operation_id());
+    sqlx::query("CREATE TEMP TABLE compliance_counts(name text PRIMARY KEY, count bigint NOT NULL) ON COMMIT DROP")
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    record_count(tx, "redacted_edge_targets", redactions).await?;
+    record_count(tx, "suppressed_keys", 0).await
 }
 
 async fn create_selected_sets(
@@ -626,20 +651,26 @@ async fn upsert_audit_outcome(
         "INSERT INTO proxima_core.compliance_audit_log(
              operation_id, target_kind, outcome, refusal, owner_ref_digest,
              requester_digest, source_scope_digest, derived_auth_path, requested_at,
-             completed_at, memories_count, goals_count, edges_count,
+             completed_at, memories_count, goals_count, wake_configs_count,
+             blobs_count, blob_uploads_count, sidecar_rows_count, edges_count,
              receipts_count, source_batches_count,
              source_cursors_count, embeddings_count, embedding_jobs_count, mcp_call_rows_count,
              change_events_count, redacted_edge_targets_count, suppressed_keys_count,
              delegated_authority_grants_count, cited_object_purge_pending)
          VALUES ($1, $2, $3::proxima_core.compliance_erase_outcome,
                  $4::proxima_core.compliance_erase_refusal, $5, $6, $7, $8, $9,
-                 now(), $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23)
+                 now(), $10, $11, $12, $13, $14, $15, $16, $17, $18, $19, $20, $21, $22, $23,
+                 $24, $25, $26, $27)
          ON CONFLICT (operation_id) DO UPDATE SET
              outcome = EXCLUDED.outcome,
              refusal = EXCLUDED.refusal,
              completed_at = EXCLUDED.completed_at,
              memories_count = EXCLUDED.memories_count,
              goals_count = EXCLUDED.goals_count,
+             wake_configs_count = EXCLUDED.wake_configs_count,
+             blobs_count = EXCLUDED.blobs_count,
+             blob_uploads_count = EXCLUDED.blob_uploads_count,
+             sidecar_rows_count = EXCLUDED.sidecar_rows_count,
              edges_count = EXCLUDED.edges_count,
              receipts_count = EXCLUDED.receipts_count,
              source_batches_count = EXCLUDED.source_batches_count,
@@ -664,6 +695,10 @@ async fn upsert_audit_outcome(
     .bind(audit.requested_at())
     .bind(i64::try_from(counts.memories).unwrap_or(i64::MAX))
     .bind(i64::try_from(counts.goals).unwrap_or(i64::MAX))
+    .bind(i64::try_from(counts.wake_configs).unwrap_or(i64::MAX))
+    .bind(i64::try_from(counts.blobs).unwrap_or(i64::MAX))
+    .bind(i64::try_from(counts.blob_uploads).unwrap_or(i64::MAX))
+    .bind(i64::try_from(counts.sidecar_rows).unwrap_or(i64::MAX))
     .bind(i64::try_from(counts.edges).unwrap_or(i64::MAX))
     .bind(i64::try_from(counts.receipts).unwrap_or(i64::MAX))
     .bind(i64::try_from(counts.source_batches).unwrap_or(i64::MAX))
@@ -789,6 +824,10 @@ async fn final_counts(tx: &mut Tx<'_>) -> Result<ComplianceEraseCounts, StorageE
     Ok(ComplianceEraseCounts {
         memories: count_named(tx, "memories").await?,
         goals: count_named(tx, "goals").await?,
+        wake_configs: count_named(tx, "wake_configs").await?,
+        blobs: count_named(tx, "blobs").await?,
+        blob_uploads: count_named(tx, "blob_uploads").await?,
+        sidecar_rows: count_named(tx, "sidecar_rows").await?,
         edges: count_named(tx, "edges").await?,
         receipts: count_named(tx, "receipts").await?,
         source_batches: count_named(tx, "source_batches").await?,
@@ -871,25 +910,23 @@ async fn delete_selected_table(
     .await
 }
 
-/// Delete cooled stubs for selected admissions, their cold objects, then GC Content.
-async fn delete_selected_cooled(
-    tx: &mut Tx<'_>,
-    cold: &dyn ColdObjectStore,
-) -> Result<u64, StorageError> {
+/// Delete cooled stubs for selected admissions and mark their cold objects
+/// pending destruction. The objects themselves are destroyed after this
+/// transaction commits (see [`super::forget::purge_cold_objects_after_commit`]):
+/// deleting them here would destroy the payload of an admission that a
+/// rollback puts back.
+async fn delete_selected_cooled(tx: &mut Tx<'_>) -> Result<(u64, ColdPurgePlan), StorageError> {
     let keys: Vec<String> = sqlx::query_scalar(
-        "SELECT c.object_key
+        "INSERT INTO proxima_core.cold_purge_pending (object_key, owner_id)
+         SELECT c.object_key, c.owner_id
            FROM proxima_core.cooled c
-           JOIN selected_memories sm ON sm.memory_id = c.t",
+           JOIN selected_memories sm ON sm.memory_id = c.t
+         ON CONFLICT (object_key) DO UPDATE SET enqueued_at = now()
+         RETURNING object_key",
     )
     .fetch_all(&mut **tx)
     .await
     .map_err(map_err)?;
-    for key in &keys {
-        match cold.delete(key).await {
-            Ok(()) | Err(StorageError::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-    }
     let deleted = sqlx::query(
         "DELETE FROM proxima_core.cooled c
           WHERE EXISTS (
@@ -900,7 +937,7 @@ async fn delete_selected_cooled(
     .await
     .map_err(map_err)?
     .rows_affected();
-    Ok(deleted)
+    Ok((deleted, ColdPurgePlan::from_keys(keys)))
 }
 
 async fn selected_content_ids(tx: &mut Tx<'_>) -> Result<Vec<uuid::Uuid>, StorageError> {
@@ -1023,6 +1060,178 @@ async fn delete_delegated_authority_grants(
     .await
     .map_err(map_err)?;
     Ok(result.rows_affected())
+}
+
+/// Destroy the owner's wake configuration. `wake_config` is owner-authored
+/// content — a free-text `prompt`, the hard-context `hard_memory_t` set, the
+/// armed `tool_ids` — and nothing else collects it: `goal.wake_id` is
+/// `ON DELETE RESTRICT` and erase never deletes the `owners` row, so a
+/// forgotten statement here leaves the prompt text behind forever.
+///
+/// Owner erase has already deleted every goal of the owner, so every wake row
+/// of that owner goes; a wake row an outside owner's goal still arms fails the
+/// RESTRICT FK and aborts the erase rather than silently surviving it.
+/// Source-scope erase selects no goals at all, so it destroys only the wake
+/// rows no surviving goal arms — the FK is the authority for the rest, and an
+/// armed wake is live behavior of a Goal the scope did not erase.
+async fn delete_wake_configs(
+    tx: &mut Tx<'_>,
+    owner: OwnerRef,
+    scope: SelectionScope<'_>,
+) -> Result<u64, StorageError> {
+    let (_owner_kind, owner_id) = owner_binds(&owner);
+    let result = match scope {
+        SelectionScope::Owner => sqlx::query(
+            "DELETE FROM proxima_core.wake_config
+              WHERE owner_id = $1",
+        )
+        .bind(owner_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?,
+        SelectionScope::Source(_) => sqlx::query(
+            "DELETE FROM proxima_core.wake_config w
+              WHERE w.owner_id = $1
+                AND NOT EXISTS (
+                    SELECT 1 FROM proxima_core.goal g WHERE g.wake_id = w.wake_id
+                )",
+        )
+        .bind(owner_id)
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?,
+    };
+    Ok(result.rows_affected())
+}
+
+/// Rows destroyed by [`delete_blobs`], reported separately because the three
+/// tables hold different owner data: content hashes, S3 upload metadata, and
+/// whatever a flavor's citation payload carries.
+struct BlobEraseCounts {
+    sidecar_rows: u64,
+    uploads: u64,
+    blobs: u64,
+}
+
+/// Destroy the owner's cited-blob rows: the registered citation sidecar rows
+/// keyed on `blob_id`, then `blob_uploads`, then `blob` itself. That order is
+/// the FK order — `blob_uploads.blob_id` and a flavor sidecar's own
+/// `blob_id` reference both point at `blob` — and `memory.blob_id` is why this
+/// runs after the memory deletions above.
+///
+/// `blob` carries `schema_id` and `content_hash`; `blob_uploads` carries
+/// `bucket`, `object_key`, `filename`, `mime`, `sha256`, `etag` and
+/// `error_message`. All of it is owner data, and nothing else collected it:
+/// erase never deletes the `owners` row, so the rows persisted forever.
+///
+/// Scope semantics mirror [`delete_wake_configs`]. Owner erase takes every
+/// blob row of the owner — the memory rows are already gone, so a surviving
+/// reference means the erase is wrong and the `NO ACTION` FK aborts it rather
+/// than letting the row survive quietly. Source-scope erase takes only blob
+/// rows no surviving `memory` row references, and only while the owner has no
+/// surviving cooled Fact/Abstraction: a cooled admission's `blob_id` lives in
+/// its cold snapshot and `hydrate_memory` writes it back, so a cooled
+/// admission is a live reference that no SQL predicate can see. This is
+/// `gc_unreferenced_content`'s rule (check `memory` *and* `cooled`) expressed
+/// as far as the schema allows — retaining a hash beats making an out-of-scope
+/// admission unhydratable.
+///
+/// `blob_uploads` rows with a NULL `blob_id` are pending or aborted uploads
+/// attributable to the owner and to no source, so source-scope erase leaves
+/// them exactly as it leaves owner-level delegated-authority grants.
+async fn delete_blobs(
+    tx: &mut Tx<'_>,
+    owner: OwnerRef,
+    scope: SelectionScope<'_>,
+    citation_mapping_sidecar_tables: &[String],
+    cited_object_sidecar_tables: &[String],
+) -> Result<BlobEraseCounts, StorageError> {
+    let (_owner_kind, owner_id) = owner_binds(&owner);
+    sqlx::query("CREATE TEMP TABLE selected_blobs(blob_id uuid PRIMARY KEY) ON COMMIT DROP")
+        .execute(&mut **tx)
+        .await
+        .map_err(map_err)?;
+    match scope {
+        SelectionScope::Owner => {
+            sqlx::query(
+                "INSERT INTO selected_blobs(blob_id)
+                 SELECT blob_id FROM proxima_core.blob WHERE owner_id = $1",
+            )
+            .bind(owner_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+        }
+        SelectionScope::Source(_) => {
+            sqlx::query(
+                "INSERT INTO selected_blobs(blob_id)
+                 SELECT b.blob_id
+                   FROM proxima_core.blob b
+                  WHERE b.owner_id = $1
+                    AND NOT EXISTS (
+                        SELECT 1 FROM proxima_core.memory m WHERE m.blob_id = b.blob_id
+                    )
+                    AND NOT EXISTS (
+                        SELECT 1 FROM proxima_core.cooled k
+                         WHERE k.owner_id = b.owner_id
+                           AND k.kind IN ('fact', 'abstraction')
+                    )",
+            )
+            .bind(owner_id)
+            .execute(&mut **tx)
+            .await
+            .map_err(map_err)?;
+        }
+    }
+    let mut sidecar_rows = delete_dynamic_sidecars(
+        tx,
+        cited_object_sidecar_tables,
+        "cited_object_id",
+        "selected_blobs",
+        "blob_id",
+    )
+    .await?;
+    sidecar_rows += delete_dynamic_sidecars(
+        tx,
+        citation_mapping_sidecar_tables,
+        "citation_mapping_id",
+        "selected_blobs",
+        "blob_id",
+    )
+    .await?;
+    let uploads = match scope {
+        SelectionScope::Owner => {
+            sqlx::query("DELETE FROM proxima_core.blob_uploads WHERE owner_id = $1")
+                .bind(owner_id)
+                .execute(&mut **tx)
+                .await
+                .map_err(map_err)?
+                .rows_affected()
+        }
+        SelectionScope::Source(_) => {
+            delete_selected_table(
+                tx,
+                "proxima_core.blob_uploads",
+                "blob_id",
+                "selected_blobs",
+                "blob_id",
+            )
+            .await?
+        }
+    };
+    let blobs = delete_selected_table(
+        tx,
+        "proxima_core.blob",
+        "blob_id",
+        "selected_blobs",
+        "blob_id",
+    )
+    .await?;
+    Ok(BlobEraseCounts {
+        sidecar_rows,
+        uploads,
+        blobs,
+    })
 }
 
 /// Delete persisted projector source cursors for the erased scope inside the

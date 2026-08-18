@@ -534,6 +534,81 @@ async fn compensate_forget_put(cold: &dyn ColdObjectStore, object_key: &str, err
     delete_cold_object(cold, object_key).await;
 }
 
+/// Cold objects a committed erase still owes the object store.
+///
+/// An erase marks each locator in `proxima_core.cold_purge_pending` inside the
+/// transaction that deletes its `cooled` row, and destroys the object only
+/// after that transaction commits ([`purge_cold_objects_after_commit`]).
+/// Deleting from inside the transaction loses the object outright when the
+/// transaction later rolls back — the locator comes back, the bytes do not —
+/// and a crash between commit and destruction leaves a reclaimable mark rather
+/// than a `cooled` row naming nothing.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct ColdPurgePlan {
+    object_keys: Vec<String>,
+}
+
+impl ColdPurgePlan {
+    pub(crate) fn from_keys(object_keys: Vec<String>) -> Self {
+        Self { object_keys }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.object_keys.is_empty()
+    }
+
+    #[must_use]
+    pub fn object_keys(&self) -> &[String] {
+        &self.object_keys
+    }
+}
+
+/// Destroy the cold objects a committed erase marked pending, clearing each
+/// mark as its object goes.
+///
+/// Best effort by construction: the erase is already committed, so a refusing
+/// object store cannot undo it. A key whose destruction (or whose mark clear)
+/// fails keeps its `cold_purge_pending` row, which is the durable record an
+/// operator retry reads — the same over-report-pending-rather-than-lose-it rule
+/// the cited-object purge follows. Returns the number of objects destroyed and
+/// cleared.
+pub async fn purge_cold_objects_after_commit(
+    pool: &PgPool,
+    cold: &dyn ColdObjectStore,
+    plan: &ColdPurgePlan,
+) -> u64 {
+    let mut purged: u64 = 0;
+    for key in plan.object_keys() {
+        match cold.delete(key).await {
+            Ok(()) | Err(StorageError::NotFound) => match clear_cold_purge_pending(pool, key).await
+            {
+                Ok(()) => purged = purged.saturating_add(1),
+                Err(error) => tracing::warn!(
+                    %error,
+                    key,
+                    "destroyed a cold object but failed to clear its purge-pending mark"
+                ),
+            },
+            Err(error) => tracing::warn!(
+                %error,
+                key,
+                "cold object outlives its committed erase; the purge-pending mark stays for retry"
+            ),
+        }
+    }
+    purged
+}
+
+async fn clear_cold_purge_pending(pool: &PgPool, object_key: &str) -> Result<(), StorageError> {
+    sqlx::query("DELETE FROM proxima_core.cold_purge_pending WHERE object_key = $1")
+        .bind(object_key)
+        .execute(pool)
+        .await
+        .map_err(map_err)?;
+    Ok(())
+}
+
 pub(crate) async fn delete_cold_object(cold: &dyn ColdObjectStore, object_key: &str) {
     match cold.delete(object_key).await {
         Ok(()) | Err(StorageError::NotFound) => {}
@@ -951,13 +1026,19 @@ pub async fn hydrate_memory(
     Ok(())
 }
 
+/// Hard-delete one admission of an abandoned owner.
+///
+/// Returns the cold objects the erase still owes the object store: the caller
+/// commits this transaction and then calls
+/// [`purge_cold_objects_after_commit`]. The cold delete cannot run here —
+/// a rollback after it would restore the `cooled` locator over destroyed
+/// bytes.
 pub async fn erase_memory(
     tx: &mut Transaction<'_, Postgres>,
     sidecars: &PgSidecarRegistryFrozen,
-    cold: &dyn ColdObjectStore,
     owner: &Owner,
     t: Uuid,
-) -> Result<(), StorageError> {
+) -> Result<ColdPurgePlan, StorageError> {
     if matches!(owner, Owner::World) {
         return Err(StorageError::ConstraintViolation(
             "World is never abandoned".into(),
@@ -993,24 +1074,25 @@ pub async fn erase_memory(
     .await
     .map_err(map_err)?
     .flatten();
-    if let Ok(key) = sqlx::query_scalar::<_, String>(
-        "SELECT object_key FROM proxima_core.cooled WHERE t = $1 AND owner_id = $2",
+    let pending: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO proxima_core.cold_purge_pending (object_key, owner_id)
+         SELECT c.object_key, c.owner_id
+           FROM proxima_core.cooled c
+          WHERE c.t = $1 AND c.owner_id = $2
+         ON CONFLICT (object_key) DO UPDATE SET enqueued_at = now()
+         RETURNING object_key",
     )
     .bind(t)
     .bind(owner.stored_owner_id())
-    .fetch_one(tx.as_mut())
+    .fetch_all(tx.as_mut())
     .await
-    {
-        match cold.delete(&key).await {
-            Ok(()) | Err(StorageError::NotFound) => {}
-            Err(err) => return Err(err),
-        }
-        sqlx::query("DELETE FROM proxima_core.cooled WHERE t = $1")
-            .bind(t)
-            .execute(tx.as_mut())
-            .await
-            .map_err(map_err)?;
-    }
+    .map_err(map_err)?;
+    sqlx::query("DELETE FROM proxima_core.cooled WHERE t = $1 AND owner_id = $2")
+        .bind(t)
+        .bind(owner.stored_owner_id())
+        .execute(tx.as_mut())
+        .await
+        .map_err(map_err)?;
     let stamped: Vec<String> = sqlx::query_scalar(
         "SELECT unnest(sidecar_tables) FROM proxima_core.memory WHERE t = $1 AND owner_id = $2",
     )
@@ -1051,7 +1133,7 @@ pub async fn erase_memory(
     .execute(tx.as_mut())
     .await
     .map_err(map_err)?;
-    Ok(())
+    Ok(ColdPurgePlan::from_keys(pending))
 }
 
 #[cfg(test)]
